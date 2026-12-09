@@ -871,7 +871,13 @@ impl SocketEngine {
                 }
                 None => cache.get(node_id).cloned(),
             };
-            datagram.map(|datagram| (datagram, engine.endpoint_candidates(node_id)))
+            datagram.map(|datagram| {
+                // 对称 NAT 对端：已知映射端口之后追加预测端口一并探测。
+                let mut candidates = engine.endpoint_candidates(node_id);
+                let predicted = crate::natpredict::predicted_ports(&candidates);
+                candidates.extend(predicted);
+                (datagram, candidates)
+            })
         };
         let Some((datagram, candidates)) = punch else {
             return;

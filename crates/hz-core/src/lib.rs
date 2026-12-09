@@ -7,6 +7,7 @@ pub mod health;
 pub mod ipc;
 pub mod keys;
 pub mod map;
+pub mod natpredict;
 pub mod netcheck;
 pub mod netif;
 pub mod netwatch;

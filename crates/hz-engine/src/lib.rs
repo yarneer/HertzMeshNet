@@ -2108,6 +2108,9 @@ fn spawn_endpoint_collector(
 struct StunRound {
     /// 第一个目标的映射（Endpoint 候选来源，None = 不可达）。
     first_mapped: Option<SocketAddr>,
+    /// 其余目标里与第一个映射不同的 IPv4 映射：对称 NAT 的特征，一并上报
+    /// 供对端做端口预测。普通 NAT 下为空。
+    extra_mapped: Vec<SocketAddr>,
     udp4_ok: bool,
     udp6_ok: bool,
     /// 每个目标的 IPv4 映射端口（NAT 比较用）。
@@ -2133,6 +2136,9 @@ async fn stun_round(engine: &Arc<SocketEngine>, targets: &[String]) -> StunRound
                 if index == 0 {
                     tracing::info!(%mapped, "stun mapped endpoint discovered");
                     round.first_mapped = Some(mapped);
+                } else if mapped.is_ipv4() && round.first_mapped != Some(mapped) {
+                    tracing::info!(%mapped, "stun mapping differs per destination (symmetric nat)");
+                    round.extra_mapped.push(mapped);
                 }
             }
             Err(error) => {
@@ -2249,7 +2255,12 @@ fn build_health_snapshot(
 async fn collect_and_report(daemon: &Arc<Engine>, engine: &Arc<SocketEngine>, coord_addr: &str) {
     let targets = daemon.stun_server_targets();
     let round = stun_round(engine, &targets).await;
-    let mut found = endpoint::collect(engine.local_addr().port(), round.first_mapped);
+    let stun_mapped: Vec<SocketAddr> = round
+        .first_mapped
+        .into_iter()
+        .chain(round.extra_mapped.iter().copied())
+        .collect();
+    let mut found = endpoint::collect(engine.local_addr().port(), &stun_mapped);
     // 端口映射候选（#77）并入本轮结果一起上报与共享（替换旧 PortMap 项）。
     let portmap = daemon
         .portmap_endpoint

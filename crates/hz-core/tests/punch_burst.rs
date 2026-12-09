@@ -62,3 +62,31 @@ async fn later_rounds_keep_punching_while_the_handshake_is_in_flight() {
     let second = drain(&sink, Duration::from_millis(1200)).await;
     assert!(!second.is_empty(), "握手在途时后续打洞轮次不应静默");
 }
+
+#[tokio::test]
+async fn symmetric_nat_peer_gets_probes_on_predicted_ports() {
+    let sink = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let hit = sink.local_addr().unwrap();
+    // 对端对两个 STUN 目标映射出相邻端口（顺序分配的对称 NAT）：下一个映射
+    // 端口落在已知最大端口之后，探测必须覆盖到真实收包端口。
+    let engine = SocketEngine::bind_with(NodeStaticSecret::random_from_rng(OsRng), 0, false)
+        .await
+        .expect("bind loopback engine");
+    let peer_secret = NodeStaticSecret::random_from_rng(OsRng);
+    engine.reconcile(vec![PeerSpec {
+        node_id: "peer".into(),
+        node_key_pub: NodePublicKey::from(&peer_secret).to_bytes(),
+        endpoints: vec![
+            format!("127.0.0.1:{}", hit.port() - 6).parse().unwrap(),
+            format!("127.0.0.1:{}", hit.port() - 5).parse().unwrap(),
+        ],
+        dst_addrs: vec!["100.64.0.2".parse().unwrap()],
+        use_relay: false,
+    }]);
+
+    engine.send_punch("peer").await;
+
+    let got = drain(&sink, Duration::from_millis(1500)).await;
+    assert!(!got.is_empty(), "预测端口 {hit} 应收到打洞包");
+    assert!(got.iter().all(|d| d[0] == MSG_HANDSHAKE_INIT));
+}
