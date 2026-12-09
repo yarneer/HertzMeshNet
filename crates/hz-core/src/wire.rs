@@ -22,7 +22,7 @@ use crate::stun::StunRouter;
 const MAX_DATAGRAM: usize = 65536;
 
 /// boringtun 定期保活间隔的桌面缺省（秒）。必须小于直连失效判据
-/// （[`crate::path::DIRECT_RX_FRESH`]），空闲直连靠保活维持新鲜度。
+/// （[`crate::path::direct_rx_fresh_window`] 随本值缩放），空闲直连靠保活维持新鲜度。
 /// 引擎经 [`set_persistent_keepalive_secs`] 注入移动端档位（#98：
 /// Android 25 秒，运营商 UDP NAT 映射超时通常大于 30 秒）。
 const DEFAULT_KEEPALIVE_SECS: u16 = 8;
@@ -653,7 +653,15 @@ pub struct SocketEngine {
     relay: Arc<StdMutex<Option<Arc<RelayClient>>>>,
     stun_router: Arc<StunRouter>,
     punch_in: Arc<StdMutex<Option<mpsc::Sender<Vec<u8>>>>>,
+    /// 每个对端最近一次打洞握手发起包。握手槽位被在途交换占着时
+    /// [`Engine::punch_handshake`] 让位返回 None，后续轮次重放它来刷新 NAT 映射。
+    punch_cache: Arc<StdMutex<HashMap<String, Vec<u8>>>>,
 }
+
+/// 一轮打洞朝每个候选连发的包数与间隔：单包丢失、或双方出包时序差一点
+/// （对端 NAT 在我方首包到达时尚未为我方开洞）都会让单包打洞整轮落空。
+const PUNCH_BURST_PACKETS: usize = 5;
+const PUNCH_BURST_GAP: Duration = Duration::from_millis(150);
 
 /// 一次重绑的结果。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -701,6 +709,7 @@ impl SocketEngine {
             relay: Arc::new(StdMutex::new(None)),
             stun_router: Arc::new(StunRouter::default()),
             punch_in: Arc::new(StdMutex::new(None)),
+            punch_cache: Arc::new(StdMutex::new(HashMap::new())),
         })
     }
 
@@ -846,14 +855,23 @@ impl SocketEngine {
         self.stun_router.query(&self.socket(), server).await
     }
 
-    /// 朝对端全部候选 Endpoint 发一个握手发起包（打洞）。v6 候选在最前，
-    /// 逐个尝试；单个候选发送失败只记录。
+    /// 朝对端全部候选 Endpoint 打洞：握手发起包连发 [`PUNCH_BURST_PACKETS`]
+    /// 个（首包立即发出，其余在后台按 [`PUNCH_BURST_GAP`] 间隔补发，不阻塞调用方）。
+    /// v6 候选在最前；单个候选发送失败只记录。握手槽位被在途交换占着时重放
+    /// 上一次的发起包（同一个包，不重置握手），仍能刷新 NAT 映射。
     pub async fn send_punch(&self, node_id: &str) {
         let punch = {
             let mut engine = self.engine.lock().expect("engine poisoned");
-            engine
-                .punch_handshake(node_id)
-                .map(|datagram| (datagram, engine.endpoint_candidates(node_id)))
+            let fresh = engine.punch_handshake(node_id);
+            let mut cache = self.punch_cache.lock().expect("punch cache poisoned");
+            let datagram = match fresh {
+                Some(datagram) => {
+                    cache.insert(node_id.to_owned(), datagram.clone());
+                    Some(datagram)
+                }
+                None => cache.get(node_id).cloned(),
+            };
+            datagram.map(|datagram| (datagram, engine.endpoint_candidates(node_id)))
         };
         let Some((datagram, candidates)) = punch else {
             return;
@@ -862,16 +880,17 @@ impl SocketEngine {
             tracing::debug!(node_id, "punch without any candidate endpoint");
         }
         let socket = self.socket();
-        for candidate in candidates {
-            if let Err(error) = send_udp(&socket, &datagram, candidate).await {
-                tracing::debug!(
-                    node_id,
-                    endpoint = %candidate,
-                    error = %format!("{error:#}"),
-                    "punch send failed"
-                );
-            }
+        punch_once(&socket, node_id, &datagram, &candidates).await;
+        if candidates.is_empty() {
+            return;
         }
+        let node_id = node_id.to_owned();
+        tokio::spawn(async move {
+            for _ in 1..PUNCH_BURST_PACKETS {
+                tokio::time::sleep(PUNCH_BURST_GAP).await;
+                punch_once(&socket, &node_id, &datagram, &candidates).await;
+            }
+        });
     }
 
     pub fn local_addr(&self) -> SocketAddr {
@@ -1106,6 +1125,20 @@ pub(crate) fn dual_stack_peer_addr(addr: SocketAddr) -> SocketAddr {
     match addr.ip().to_canonical() {
         IpAddr::V4(v4) if addr.is_ipv6() => SocketAddr::new(IpAddr::V4(v4), addr.port()),
         _ => addr,
+    }
+}
+
+/// 朝全部候选各发一次打洞包；单个候选失败只记录。
+async fn punch_once(socket: &UdpSocket, node_id: &str, datagram: &[u8], candidates: &[SocketAddr]) {
+    for candidate in candidates {
+        if let Err(error) = send_udp(socket, datagram, *candidate).await {
+            tracing::debug!(
+                node_id,
+                endpoint = %candidate,
+                error = %format!("{error:#}"),
+                "punch send failed"
+            );
+        }
     }
 }
 

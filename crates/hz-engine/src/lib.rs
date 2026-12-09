@@ -2167,6 +2167,8 @@ fn relay_reason_map(
         .unwrap_or_default();
     let peers = peer_endpoint_view(&daemon.map_cache, &own_node_id);
     let direct_rx = engine.direct_rx_ages();
+    let fresh_window =
+        hz_core::path::direct_rx_fresh_window(hz_core::wire::persistent_keepalive_secs());
     let obs = daemon.punch_obs.lock().expect("punch obs poisoned").clone();
     engine
         .peer_reports()
@@ -2180,7 +2182,7 @@ fn relay_reason_map(
             let rx_fresh = direct_rx
                 .get(&report.node_id)
                 .and_then(|age| *age)
-                .is_some_and(|age| age <= hz_core::path::DIRECT_RX_FRESH);
+                .is_some_and(|age| age <= fresh_window);
             let _ = obs; // offer_at 仅日志/调试用，原因判定只看 ack（§4）
             let reason = relay_reason(&hz_core::health::RelayReasonInput {
                 local_udp_ok,
@@ -2372,7 +2374,9 @@ fn spawn_path_task(
     engine.set_punch_handler(punch_tx);
     let mut punch_rx = punch_rx;
     tokio::spawn(async move {
-        let mut manager = PathManager::new();
+        let mut manager = PathManager::with_fresh_window(hz_core::path::direct_rx_fresh_window(
+            hz_core::wire::persistent_keepalive_secs(),
+        ));
         let mut ticker = tokio::time::interval(Duration::from_secs(1));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
