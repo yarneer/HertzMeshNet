@@ -12,12 +12,13 @@ use std::time::{Duration, Instant};
 /// 实际窗口随保活间隔缩放，见 [`direct_rx_fresh_window`]。
 pub const DIRECT_RX_FRESH: Duration = Duration::from_secs(10);
 
-/// 按保活间隔（秒）算直连新鲜窗口：两个保活周期加 2 秒余量，既容忍丢一个
-/// 保活包，也保证窗口大于保活间隔（空闲直连靠保活维持新鲜度；Android 25s
-/// 保活下固定 10s 窗口会让空闲直连每 10 秒被判失效、反复退回 Relay）。
-/// 不低于 [`DIRECT_RX_FRESH`]。
+/// 按保活间隔（秒）算直连新鲜窗口：一个保活周期加 2 秒余量，保证窗口大于
+/// 保活间隔（空闲直连靠保活维持新鲜度；Android 25s 保活下固定 10s 窗口会让
+/// 空闲直连每 10 秒被判失效、反复退回 Relay）。不低于 [`DIRECT_RX_FRESH`]：
+/// 桌面 8s 保活恰为 10s，直连被阻断后退回 Relay 的时限不变（Seam A
+/// block-direct-fallback 以 15s 为上限）。
 pub fn direct_rx_fresh_window(keepalive_secs: u16) -> Duration {
-    (Duration::from_secs(u64::from(keepalive_secs) * 2 + 2)).max(DIRECT_RX_FRESH)
+    (Duration::from_secs(u64::from(keepalive_secs) + 2)).max(DIRECT_RX_FRESH)
 }
 
 /// 打洞重试起步间隔与上限：Relayed 状态下按此节奏重试升级。起步值给
@@ -267,9 +268,10 @@ mod tests {
 
     #[test]
     fn fresh_window_scales_with_keepalive_and_never_drops_below_floor() {
-        // 桌面 8s 保活：至少容忍丢一个保活包；Android 25s 保活远大于旧的 10s 固定窗口。
-        assert!(direct_rx_fresh_window(8) >= Duration::from_secs(16));
-        assert!(direct_rx_fresh_window(25) >= Duration::from_secs(50));
+        // 桌面 8s 保活：与旧的固定窗口一致（退回 Relay 的时限不变）；
+        // Android 25s 保活远大于旧窗口，必须放宽。
+        assert_eq!(direct_rx_fresh_window(8), DIRECT_RX_FRESH);
+        assert_eq!(direct_rx_fresh_window(25), Duration::from_secs(27));
         assert_eq!(direct_rx_fresh_window(1), DIRECT_RX_FRESH);
     }
 
