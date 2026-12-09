@@ -63,10 +63,8 @@ pub fn rank(endpoints: &[DiscoveredEndpoint]) -> Vec<DiscoveredEndpoint> {
 
 /// 收集本机 Endpoint。stun_mapped 是共享 socket 上 STUN 查询的结果（查询
 /// 由 [`crate::wire::SocketEngine::stun_query`] 发起，因为响应要走引擎的
-/// 收包循环）；空表示 STUN 不可达，跳过该来源。对称 NAT 下不同 STUN 目标
-/// 得到不同映射端口，全部上报：对端据此识别端点相关映射并做端口预测
-/// （[`crate::natpredict`]）；普通 NAT 下映射相同，去重后只剩一个。
-pub fn collect(wg_port: u16, stun_mapped: &[SocketAddr]) -> Vec<DiscoveredEndpoint> {
+/// 收包循环）；None 表示 STUN 不可达，跳过该来源。
+pub fn collect(wg_port: u16, stun_mapped: Option<SocketAddr>) -> Vec<DiscoveredEndpoint> {
     let mut out = Vec::new();
     for ip in interface_addrs() {
         match ip {
@@ -88,9 +86,9 @@ pub fn collect(wg_port: u16, stun_mapped: &[SocketAddr]) -> Vec<DiscoveredEndpoi
             }
         }
     }
-    for mapped in stun_mapped {
+    if let Some(mapped) = stun_mapped {
         out.push(DiscoveredEndpoint {
-            addr: *mapped,
+            addr: mapped,
             kind: EndpointKind::Stun,
         });
     }
@@ -247,28 +245,9 @@ mod tests {
     }
 
     #[test]
-    fn collect_reports_every_distinct_stun_mapping_but_dedups_identical_ones() {
-        let stun_ports = |mapped: &[SocketAddr]| {
-            collect(51820, mapped)
-                .into_iter()
-                .filter(|endpoint| endpoint.kind == EndpointKind::Stun)
-                .map(|endpoint| endpoint.addr.port())
-                .collect::<Vec<_>>()
-        };
-        let easy: Vec<SocketAddr> = vec!["192.0.2.10:41000".parse().unwrap(); 2];
-        assert_eq!(stun_ports(&easy), vec![41000]);
-        let symmetric: Vec<SocketAddr> = vec![
-            "192.0.2.10:41000".parse().unwrap(),
-            "192.0.2.10:41001".parse().unwrap(),
-        ];
-        assert_eq!(stun_ports(&symmetric), vec![41000, 41001]);
-        assert!(stun_ports(&[]).is_empty());
-    }
-
-    #[test]
     fn collect_reports_stun_and_dedups_against_lan() {
         // 同一地址既是本机 lan 又是 stun 映射（NAT1:1 场景）时保留 stun。
-        let mut found = collect(51820, &["192.0.2.10:51820".parse().unwrap()]);
+        let mut found = collect(51820, Some("192.0.2.10:51820".parse().unwrap()));
         let stun = found
             .iter()
             .find(|endpoint| endpoint.kind == EndpointKind::Stun)

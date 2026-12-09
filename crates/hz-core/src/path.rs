@@ -1,5 +1,5 @@
 //! 路径选择（FR-8）：每个对端一个状态机。Relayed 起步（保证连通优先），
-//! 打洞成功升级 Direct（IPv6 候选先试），直连接收静默超过新鲜窗口（[`direct_rx_fresh_window`]）
+//! 打洞成功升级 Direct（IPv6 候选先试），直连接收静默超过 [`DIRECT_RX_FRESH`]
 //! 后退回 Relayed 并按退避继续重试升级。输入是 Network Map 的对端 Endpoint、
 //! 引擎直连接收的新鲜度与时钟；输出是 [`PathEvent`]，由装配层（hzd）执行。
 //! 本模块不碰网络，可全平台单测。
@@ -8,18 +8,9 @@ use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
-/// 直连接收新鲜窗口的下限：超过它没从对端收到直达的 WireGuard 报文就判直连失效。
-/// 实际窗口随保活间隔缩放，见 [`direct_rx_fresh_window`]。
+/// 直连接收的新鲜窗口：超过它没从对端收到直达的 WireGuard 报文就判直连失效。
+/// 必须大于引擎的保活间隔（8s），否则空闲直连会被误判为失效。
 pub const DIRECT_RX_FRESH: Duration = Duration::from_secs(10);
-
-/// 按保活间隔（秒）算直连新鲜窗口：一个保活周期加 2 秒余量，保证窗口大于
-/// 保活间隔（空闲直连靠保活维持新鲜度；Android 25s 保活下固定 10s 窗口会让
-/// 空闲直连每 10 秒被判失效、反复退回 Relay）。不低于 [`DIRECT_RX_FRESH`]：
-/// 桌面 8s 保活恰为 10s，直连被阻断后退回 Relay 的时限不变（Seam A
-/// block-direct-fallback 以 15s 为上限）。
-pub fn direct_rx_fresh_window(keepalive_secs: u16) -> Duration {
-    (Duration::from_secs(u64::from(keepalive_secs) + 2)).max(DIRECT_RX_FRESH)
-}
 
 /// 打洞重试起步间隔与上限：Relayed 状态下按此节奏重试升级。起步值给
 /// Relay 侧握手留出完成时间——过密的强制握手会反复重置进行中的会话。
@@ -72,28 +63,14 @@ struct PeerPath {
     retry: Duration,
 }
 
+#[derive(Default)]
 pub struct PathManager {
     peers: HashMap<String, PeerPath>,
-    fresh_window: Duration,
-}
-
-impl Default for PathManager {
-    fn default() -> Self {
-        Self::with_fresh_window(DIRECT_RX_FRESH)
-    }
 }
 
 impl PathManager {
     pub fn new() -> Self {
         Self::default()
-    }
-
-    /// 指定直连新鲜窗口（装配层按保活间隔经 [`direct_rx_fresh_window`] 算出）。
-    pub fn with_fresh_window(fresh_window: Duration) -> Self {
-        Self {
-            peers: HashMap::new(),
-            fresh_window,
-        }
     }
 
     /// 推进一次状态机。direct_rx_ages 是各对端最近一次直连接收距今的时间
@@ -117,7 +94,7 @@ impl PathManager {
             let direct_fresh = direct_rx_ages
                 .get(&peer.node_id)
                 .and_then(|age| *age)
-                .is_some_and(|age| age <= self.fresh_window);
+                .is_some_and(|age| age <= DIRECT_RX_FRESH);
             if candidate.direct {
                 if direct_fresh {
                     continue;
@@ -263,46 +240,6 @@ mod tests {
                 PathEvent::SendOffer { node_id: id.into() },
                 PathEvent::SendHandshake { node_id: id.into() },
             ]
-        );
-    }
-
-    #[test]
-    fn fresh_window_scales_with_keepalive_and_never_drops_below_floor() {
-        // 桌面 8s 保活：与旧的固定窗口一致（退回 Relay 的时限不变）；
-        // Android 25s 保活远大于旧窗口，必须放宽。
-        assert_eq!(direct_rx_fresh_window(8), DIRECT_RX_FRESH);
-        assert_eq!(direct_rx_fresh_window(25), Duration::from_secs(27));
-        assert_eq!(direct_rx_fresh_window(1), DIRECT_RX_FRESH);
-    }
-
-    #[test]
-    fn idle_direct_with_slow_keepalive_is_not_declared_dead() {
-        let id = "n5";
-        let start = Instant::now();
-        let mut slow = PathManager::with_fresh_window(direct_rx_fresh_window(25));
-        slow.tick(start, &[endpoints(id)], &ages(id, Some(0)));
-        // 距上次直连接收 24s（刚好在 25s 保活之间）：不应退回 Relay。
-        assert!(
-            slow.tick(
-                start + Duration::from_secs(1),
-                &[endpoints(id)],
-                &ages(id, Some(24))
-            )
-            .is_empty()
-        );
-        assert!(slow.is_direct(id));
-
-        let mut fixed = PathManager::new();
-        fixed.tick(start, &[endpoints(id)], &ages(id, Some(0)));
-        assert!(
-            !fixed
-                .tick(
-                    start + Duration::from_secs(1),
-                    &[endpoints(id)],
-                    &ages(id, Some(24))
-                )
-                .is_empty(),
-            "对照：默认窗口下同样的静默会被判失效"
         );
     }
 
