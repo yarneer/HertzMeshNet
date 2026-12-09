@@ -476,6 +476,8 @@ usage() {
   up <scenario>     搭建拓扑（scenarios/ 下的场景名）
   down              拆除全部 hz- 拓扑产物（幂等）
   run <scenario>    搭建 + 执行断言套件 + 拆除；失败时保留现场日志
+  measure-dual-stack <v4-ms> <v6-ms> <auto|ipv4|ipv6>
+                    测量双栈 Direct Path（每方向单程注入延迟）
   selftest          NAT 类型行为自检（fullcone/portrestricted/symmetric）
   build             只构建 hz-coord/hzd/hz 到 /out
   dump              打印当前各命名空间的失败现场信息
@@ -490,6 +492,10 @@ main() {
   case "$cmd" in
     up) shift; [[ $# -eq 1 ]] || { usage >&2; exit 2; }; cmd_up "$1" ;;
     run) shift; [[ $# -eq 1 ]] || { usage >&2; exit 2; }; cmd_run "$1" ;;
+    measure-dual-stack)
+      shift; [[ $# -eq 3 ]] || { usage >&2; exit 2; }
+      source "$TOPO_DIR/dual_stack.sh"
+      measure_dual_stack "$@" ;;
     down) cmd_down ;;
     selftest) cmd_selftest ;;
     build) build_binaries ;;
